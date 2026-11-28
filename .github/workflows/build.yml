@@ -1,0 +1,213 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Proje yaz
+        run: |
+          mkdir -p ~/p/app/src/main/java/com/ov/clicker ~/p/app/src/main/aidl/com/ov/clicker
+          cd ~/p
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+            namespace 'com.ov.clicker'
+            compileSdk 34
+            defaultConfig { applicationId 'com.ov.clicker'; minSdk 26; targetSdk 30; versionCode 1; versionName '1' }
+            buildFeatures { aidl true }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          dependencies {
+            implementation 'dev.rikka.shizuku:api:13.1.5'
+            implementation 'dev.rikka.shizuku:provider:13.1.5'
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+          <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+          <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+          <application android:label="OverlayClicker" android:theme="@android:style/Theme.Material.NoActionBar">
+          <activity android:name=".MainActivity" android:exported="true">
+          <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+          </activity>
+          <service android:name=".OverlayService" android:exported="false"/>
+          <provider android:name="rikka.shizuku.ShizukuProvider" android:authorities="com.ov.clicker.shizuku" android:multiprocess="false" android:enabled="true" android:exported="true" android:permission="android.permission.INTERACT_ACROSS_USERS_FULL"/>
+          </application>
+          </manifest>
+          EOF
+          cat > app/src/main/aidl/com/ov/clicker/ITouch.aidl <<'EOF'
+          package com.ov.clicker;
+          interface ITouch {
+          void destroy() = 16777114;
+          void tap(int x, int y) = 1;
+          }
+          EOF
+          cat > app/src/main/java/com/ov/clicker/TouchService.java <<'EOF'
+          package com.ov.clicker;
+          import android.os.SystemClock;
+          import android.view.*;
+          import java.lang.reflect.Method;
+          public class TouchService extends ITouch.Stub {
+          Object im; Method inj;
+          public TouchService() { try { im = Class.forName("android.hardware.input.InputManager").getMethod("getInstance").invoke(null); inj = im.getClass().getMethod("injectInputEvent", InputEvent.class, int.class); } catch (Throwable t) {} }
+          public void destroy() { System.exit(0); }
+          public void tap(int x, int y) { try { long t = SystemClock.uptimeMillis(); send(MotionEvent.ACTION_DOWN, t, t, x, y); send(MotionEvent.ACTION_UP, t, SystemClock.uptimeMillis(), x, y); } catch (Throwable e) {} }
+          void send(int a, long down, long when, int x, int y) throws Exception {
+          MotionEvent e = MotionEvent.obtain(down, when, a, x, y, 0);
+          e.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+          inj.invoke(im, e, 0);
+          e.recycle();
+          }
+          }
+          EOF
+          cat > app/src/main/java/com/ov/clicker/MainActivity.java <<'EOF'
+          package com.ov.clicker;
+          import android.app.Activity;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.*;
+          import rikka.shizuku.Shizuku;
+          public class MainActivity extends Activity {
+          protected void onCreate(Bundle b) {
+          super.onCreate(b);
+          TextView t = new TextView(this); t.setTextSize(20); t.setPadding(40, 80, 40, 40);
+          t.setText("BAŞLAT'a bas");
+          Button bt = new Button(this); bt.setText("BAŞLAT");
+          LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.VERTICAL); l.addView(t); l.addView(bt);
+          setContentView(l);
+          bt.setOnClickListener(v -> {
+          if (!Settings.canDrawOverlays(this)) { startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))); t.setText("Açılan ekranda izni ver, geri gel, tekrar BAŞLAT'a bas"); return; }
+          if (!Shizuku.pingBinder()) { t.setText("Shizuku çalışmıyor. Shizuku uygulamasını aç, Başlat'a bas, sonra tekrar dene."); return; }
+          if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) { Shizuku.requestPermission(1); t.setText("İzin ver'e bas, sonra tekrar BAŞLAT'a bas"); return; }
+          startService(new Intent(this, OverlayService.class));
+          t.setText("Tamam! Oyunu aç. Kırmızı Aç balonuna bas.");
+          });
+          }
+          }
+          EOF
+          cat > app/src/main/java/com/ov/clicker/OverlayService.java <<'EOF'
+          package com.ov.clicker;
+          import android.app.*;
+          import android.content.*;
+          import android.graphics.*;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.*;
+          import android.view.*;
+          import android.widget.*;
+          import rikka.shizuku.Shizuku;
+          public class OverlayService extends Service {
+          WindowManager wm; Handler bg; volatile ITouch touch; volatile boolean running; volatile int cps = 10, px, py;
+          View panel, point, trig; TextView bub, cpsTv; Button go; boolean open;
+          WindowManager.LayoutParams bl, pl, ql, tl; ServiceConnection sc; Shizuku.UserServiceArgs args;
+          public IBinder onBind(Intent i) { return null; }
+          int d(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+          Runnable loop = new Runnable() { public void run() { if (!running) return; try { touch.tap(px, py); } catch (Throwable e) {} bg.postDelayed(this, 1000 / cps); } };
+          TextView circle(String s, int c) {
+          TextView t = new TextView(this); t.setText(s); t.setTextColor(Color.WHITE); t.setTextSize(11); t.setGravity(Gravity.CENTER);
+          GradientDrawable g = new GradientDrawable(); g.setShape(GradientDrawable.OVAL); g.setColor(c); g.setStroke(d(2), Color.WHITE); t.setBackground(g); return t;
+          }
+          WindowManager.LayoutParams lp(int w, int h, int x, int y, boolean tc) {
+          WindowManager.LayoutParams p = new WindowManager.LayoutParams(w, h, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS | (tc ? 0 : WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE), PixelFormat.TRANSLUCENT);
+          p.gravity = Gravity.TOP | Gravity.START; p.x = x; p.y = y; return p;
+          }
+          Button btn(String s, View.OnClickListener l) { Button b = new Button(this); b.setText(s); b.setOnClickListener(l); return b; }
+          View.OnTouchListener dragL(WindowManager.LayoutParams p, Runnable tap) {
+          return new View.OnTouchListener() {
+          float dx, dy; int sx, sy; boolean mv;
+          public boolean onTouch(View v, MotionEvent e) {
+          int a = e.getActionMasked();
+          if (a == MotionEvent.ACTION_DOWN) { dx = e.getRawX(); dy = e.getRawY(); sx = p.x; sy = p.y; mv = false; }
+          else if (a == MotionEvent.ACTION_MOVE) { if (Math.abs(e.getRawX() - dx) > 15 || Math.abs(e.getRawY() - dy) > 15) mv = true; if (mv) { p.x = sx + (int) (e.getRawX() - dx); p.y = sy + (int) (e.getRawY() - dy); wm.updateViewLayout(v, p); } }
+          else if (a == MotionEvent.ACTION_UP && !mv && tap != null) tap.run();
+          return true;
+          }
+          };
+          }
+          void setCps(int n) { cps = Math.max(1, Math.min(50, n)); cpsTv.setText("  CPS: " + cps + "  "); }
+          void panelShow(boolean s) {
+          open = s; panel.setVisibility(s ? View.VISIBLE : View.GONE);
+          if (s) ql.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE; else ql.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+          wm.updateViewLayout(point, ql);
+          }
+          void start() {
+          if (running) return;
+          if (touch == null) { Toast.makeText(this, "Shizuku bağlı değil", Toast.LENGTH_SHORT).show(); return; }
+          int[] c = new int[2]; point.getLocationOnScreen(c);
+          px = c[0] + point.getWidth() / 2; py = c[1] + point.getHeight() / 2;
+          running = true; bg.post(loop); bub.setText("■"); go.setText("DURDUR");
+          }
+          void stop() { running = false; bg.removeCallbacks(loop); bub.setText("Aç"); go.setText("BAŞLAT"); }
+          public void onCreate() {
+          super.onCreate();
+          getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel("o", "Overlay", NotificationManager.IMPORTANCE_LOW));
+          startForeground(1, new Notification.Builder(this, "o").setSmallIcon(android.R.drawable.ic_menu_info_details).setContentTitle("OverlayClicker").build());
+          wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+          HandlerThread ht = new HandlerThread("tap"); ht.start(); bg = new Handler(ht.getLooper());
+          bub = circle("Aç", 0xFFD32F2F); point = circle("1", 0xFFFFA000); trig = circle("TETİK", 0xFF1565C0);
+          bl = lp(d(56), d(56), d(10), d(200), true);
+          ql = lp(d(44), d(44), d(300), d(300), false);
+          tl = lp(d(90), d(90), d(10), d(400), true);
+          bub.setOnTouchListener(dragL(bl, () -> { if (running) stop(); else panelShow(!open); }));
+          point.setOnTouchListener(dragL(ql, null));
+          View.OnTouchListener tdrag = dragL(tl, null);
+          trig.setOnTouchListener((v, e) -> {
+          if (open) return tdrag.onTouch(v, e);
+          int a = e.getActionMasked();
+          if (a == MotionEvent.ACTION_DOWN) start();
+          else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) stop();
+          return true;
+          });
+          LinearLayout pn = new LinearLayout(this); pn.setOrientation(LinearLayout.VERTICAL); pn.setBackgroundColor(0xEE111111); pn.setPadding(d(10), d(10), d(10), d(10));
+          LinearLayout row = new LinearLayout(this); row.setGravity(Gravity.CENTER_VERTICAL);
+          cpsTv = new TextView(this); cpsTv.setTextColor(Color.WHITE); cpsTv.setTextSize(16);
+          row.addView(btn("-", v -> setCps(cps - 1))); row.addView(cpsTv); row.addView(btn("+", v -> setCps(cps + 1)));
+          go = btn("BAŞLAT", v -> { if (running) stop(); else { panelShow(false); start(); } });
+          pn.addView(row); pn.addView(go); pn.addView(btn("KAPAT", v -> stopSelf()));
+          setCps(10);
+          panel = pn; pl = lp(-2, -2, d(80), d(120), true); panel.setVisibility(View.GONE);
+          wm.addView(panel, pl); wm.addView(point, ql); wm.addView(trig, tl); wm.addView(bub, bl);
+          args = new Shizuku.UserServiceArgs(new ComponentName(getPackageName(), TouchService.class.getName())).processNameSuffix("touch").daemon(false).version(1);
+          sc = new ServiceConnection() {
+          public void onServiceConnected(ComponentName n, IBinder b) { touch = ITouch.Stub.asInterface(b); }
+          public void onServiceDisconnected(ComponentName n) { touch = null; }
+          };
+          try { Shizuku.bindUserService(args, sc); } catch (Throwable t) {}
+          }
+          public void onDestroy() {
+          stop();
+          for (View v : new View[]{panel, point, trig, bub}) try { wm.removeView(v); } catch (Throwable t) {}
+          try { Shizuku.unbindUserService(args, sc, true); } catch (Throwable t) {}
+          super.onDestroy();
+          }
+          }
+          EOF
+      - name: Derle
+        working-directory: /home/runner/p
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: /home/runner/p/app/build/outputs/apk/debug/app-debug.apk
